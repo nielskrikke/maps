@@ -69,3 +69,65 @@ FOR ALL USING (
   )
 );
 
+-- 9. Add world calendar table (singleton row per campaign)
+CREATE TABLE IF NOT EXISTS public.world_calendar (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    seasons jsonb NOT NULL DEFAULT '[{"name":"Spring","days":90},{"name":"Summer","days":90},{"name":"Autumn","days":90},{"name":"Winter","days":90}]'::jsonb,
+    day_names jsonb NOT NULL DEFAULT '["Moonday","Tarsday","Wheday","Thorsday","Fryday","Saturnday","Sunday"]'::jsonb,
+    hours_per_day integer NOT NULL DEFAULT 24,
+    current_hour integer NOT NULL DEFAULT 0,
+    current_day integer NOT NULL DEFAULT 0,
+    created_at timestamp with time zone DEFAULT timezone('utc'::text, now()) NOT NULL,
+    updated_at timestamp with time zone DEFAULT timezone('utc'::text, now()) NOT NULL
+);
+
+-- Enable RLS and setup DM access policies
+ALTER TABLE public.world_calendar ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Enable read for all users calendar" ON public.world_calendar FOR SELECT USING (true);
+CREATE POLICY "Enable all actions for DMs on calendar" ON public.world_calendar
+FOR ALL USING (
+  EXISTS (
+    SELECT 1 FROM public.users 
+    WHERE id = auth.uid() AND role = 'DM'
+  )
+);
+
+-- 10. Add day parts (stages of the day) to the world calendar.
+--     start_hours holds one start hour per season, aligned with the seasons array.
+ALTER TABLE public.world_calendar ADD COLUMN IF NOT EXISTS day_parts jsonb NOT NULL DEFAULT '[
+  {"name": "Dawn", "start_hours": [6, 6, 6, 6]},
+  {"name": "Morn", "start_hours": [9, 9, 9, 9]},
+  {"name": "Noon", "start_hours": [12, 12, 12, 12]},
+  {"name": "Dusk", "start_hours": [18, 18, 18, 18]},
+  {"name": "Night", "start_hours": [21, 21, 21, 21]}
+]'::jsonb;
+
+-- 11. Add custom months and the campaign start date to the world calendar.
+--     month lengths are kept aligned with the total season length.
+ALTER TABLE public.world_calendar ADD COLUMN IF NOT EXISTS months jsonb NOT NULL DEFAULT '[
+  {"name": "Bloom", "days": 30},
+  {"name": "Thaw", "days": 30},
+  {"name": "Rain", "days": 30},
+  {"name": "Sun", "days": 30},
+  {"name": "Ember", "days": 30},
+  {"name": "Drought", "days": 30},
+  {"name": "Harvest", "days": 30},
+  {"name": "Gale", "days": 30},
+  {"name": "Fall", "days": 30},
+  {"name": "Frost", "days": 30},
+  {"name": "Snow", "days": 30},
+  {"name": "Deepwinter", "days": 30}
+]'::jsonb;
+
+ALTER TABLE public.world_calendar ADD COLUMN IF NOT EXISTS campaign_start jsonb NOT NULL DEFAULT '{"year": 1, "month": 0, "day": 0, "hour": 0}'::jsonb;
+
+-- 12. Calendar integration for progress clocks
+--     unit: what the clock tracks ('day' or 'hour'); events: popups that fire
+--     when filled reaches a part; last_synced_* / auto_tracked: auto-advance state.
+ALTER TABLE public.progress_clocks ADD COLUMN IF NOT EXISTS unit text NOT NULL DEFAULT 'day';
+ALTER TABLE public.progress_clocks ADD COLUMN IF NOT EXISTS events jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.progress_clocks ADD COLUMN IF NOT EXISTS last_synced_day integer NOT NULL DEFAULT 0;
+ALTER TABLE public.progress_clocks ADD COLUMN IF NOT EXISTS last_synced_hour integer NOT NULL DEFAULT 0;
+ALTER TABLE public.progress_clocks ADD COLUMN IF NOT EXISTS auto_tracked boolean NOT NULL DEFAULT false;
+

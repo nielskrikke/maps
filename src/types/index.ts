@@ -164,6 +164,13 @@ export type Comment = {
   users: { username: string }; // For joined data
 };
 
+export type ClockEventDef = {
+  id: string;
+  at: number; // 1-based part number (filled value) at which the event triggers
+  title: string;
+  text: string;
+};
+
 export type Clock = {
   id: string;
   title: string;
@@ -174,6 +181,59 @@ export type Clock = {
   is_visible: boolean;
   created_by: string;
   created_at: string;
+  unit?: 'hour' | 'day'; // what this clock tracks in the world calendar
+  events?: ClockEventDef[]; // events that fire when filled reaches specific parts
+  last_synced_day?: number; // world day position last auto-synced to
+  last_synced_hour?: number; // world hour position last auto-synced to
+  auto_tracked?: boolean; // whether this clock auto-advances with the calendar
+};
+
+export type ClockEventTriggered = {
+  clockId: string;
+  clockTitle: string;
+  part: number;
+  title: string;
+  text: string;
+};
+
+export type ClockEventNotification = ClockEventTriggered & {
+  id: string;
+};
+
+export type SeasonDef = {
+  name: string;
+  days: number; // number of days this season lasts
+};
+
+export type MonthDef = {
+  name: string;
+  days: number; // number of days this month lasts
+};
+
+export type CampaignStart = {
+  year: number; // 1-based absolute year the campaign begins in
+  month: number; // 0-based month index into months[]
+  day: number; // 0-based day within that month
+  hour: number; // 0-based hour of day
+};
+
+export type DayPartDef = {
+  name: string; // e.g. "Dawn", "Noon", "Night"
+  start_hours: number[]; // 0-based start hour per season, aligned with seasons[] by index
+};
+
+export type WorldCalendar = {
+  id: string;
+  seasons: SeasonDef[]; // ordered list of seasons with their lengths
+  months: MonthDef[]; // ordered list of months with their lengths (aligned to the same year total)
+  day_names: string[]; // ordered list of weekday names (cycles)
+  day_parts: DayPartDef[]; // ordered stages of the day, start hours can vary per season
+  campaign_start: CampaignStart; // absolute date/time the campaign began
+  hours_per_day: number; // custom hours in a day
+  current_hour: number; // 0-based hours elapsed within the current campaign day cycle
+  current_day: number; // 0-based total days elapsed in the campaign
+  created_at?: string;
+  updated_at?: string;
 };
 
 export type FactionRelationType = 'positive' | 'negative' | 'neutral';

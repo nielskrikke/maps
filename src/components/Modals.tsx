@@ -5,12 +5,14 @@ import { createClient } from '@supabase/supabase-js';
 import { useAuth } from '../App';
 import { useAppContext } from '../contexts/AppContext';
 import { useItems, ApiItem } from './ItemProvider';
-import { Map as MapType, Pin, PinData, PinType, PinSectionType, PinSection, InventoryItem, Character, CharacterRelationship, MapTypeEnum, UserProfile, WikiPage, Clock, MapLabel } from '../types';
+import { Map as MapType, Pin, PinData, PinType, PinSectionType, PinSection, InventoryItem, Character, CharacterRelationship, MapTypeEnum, UserProfile, WikiPage, Clock, ClockEventDef, MapLabel, WorldCalendar, SeasonDef, MonthDef, DayPartDef } from '../types';
 import { Icon } from './Icons';
 import { RichTextEditor } from './RichTextEditor';
 import MapViewer from './MapViewer';
 import { cn } from '../lib/utils';
 import { ProgressClock } from './ProgressClock';
+import { DEFAULT_CALENDAR, sanitizeCalendar, totalDaysInYear, getSeasonIndex, getDayOfSeason, getWeekdayName, getYearNumber, formatTime, getCurrentDayPart, normalizeDayParts, normalizeMonths, getMonthIndex, getDayOfMonth, getMonthName, getAbsoluteDay, getElapsedWorldHours } from '../lib/calendar';
+import { normalizeClock, triggerEventsForAdvance, CLOCK_MAX } from '../lib/clock';
 
 // Helper to convert file to Base64
 const fileToBase64 = (file: File): Promise<string> => {
@@ -139,13 +141,14 @@ interface DMToolsModalProps {
     onWikiPageManagerOpen: () => void;
     onPlayerManagerOpen: () => void;
     onClockManagerOpen: () => void;
+    onCalendarManagerOpen: () => void;
     onFactionManagerOpen: () => void;
     onSignOut: () => void;
     onUserSettingsOpen: () => void;
 }
 
 export const DMToolsModal: React.FC<DMToolsModalProps> = ({
-    isOpen, onClose, onMapManagerOpen, onCharacterManagerOpen, onPinTypeManagerOpen, onWikiPageManagerOpen, onPlayerManagerOpen, onClockManagerOpen, onFactionManagerOpen, onSignOut, onUserSettingsOpen
+    isOpen, onClose, onMapManagerOpen, onCharacterManagerOpen, onPinTypeManagerOpen, onWikiPageManagerOpen, onPlayerManagerOpen, onClockManagerOpen, onCalendarManagerOpen, onFactionManagerOpen, onSignOut, onUserSettingsOpen
 }) => {
     const { user } = useAuth();
     const handleAction = (action: () => void) => {
@@ -192,6 +195,16 @@ export const DMToolsModal: React.FC<DMToolsModalProps> = ({
                         <div>
                             <div className="font-bold text-sm text-white/90 group-hover:text-white transition-colors">Progress Clocks</div>
                             <div className="text-[10px] text-dnd-text/30">Track complexity and time</div>
+                        </div>
+                    </button>
+
+                    <button onClick={() => handleAction(onCalendarManagerOpen)} className="w-full flex items-center gap-4 p-4 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/5 hover:border-dnd-gold/20 transition-all group text-left shadow-md">
+                        <div className="p-2.5 rounded-lg bg-dnd-dark text-dnd-gold group-hover:scale-105 transition-transform">
+                            <Icon name="calendar" className="w-5 h-5" />
+                        </div>
+                        <div>
+                            <div className="font-bold text-sm text-white/90 group-hover:text-white transition-colors">World Calendar</div>
+                            <div className="text-[10px] text-dnd-text/30">Build seasons, days and hours of your world</div>
                         </div>
                     </button>
 
@@ -3157,56 +3170,124 @@ interface ClockManagerModalProps {
     onClose: () => void;
 }
 
+const makeEventId = () =>
+    (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : `ev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
 export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, onClose }) => {
     const { user } = useAuth();
-    const { clocks, updateLocalClock, removeLocalItem, setError } = useAppContext();
+    const { clocks, updateLocalClock, removeLocalItem, setError, calendar, fireClockEvents } = useAppContext();
+
+    // Form state
     const [title, setTitle] = useState('');
     const [segments, setSegments] = useState(4);
     const [clockCount, setClockCount] = useState(1);
+    const [unit, setUnit] = useState<'day' | 'hour'>('day');
+    const [events, setEvents] = useState<ClockEventDef[]>([]);
+    const [editingId, setEditingId] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
 
-    const handleCreateClock = async (e: React.FormEvent) => {
+    const maxFilled = segments * clockCount;
+
+    const resetForm = () => {
+        setEditingId(null);
+        setTitle('');
+        setSegments(4);
+        setClockCount(1);
+        setUnit('day');
+        setEvents([]);
+    };
+
+    const startEdit = (clock: Clock) => {
+        setEditingId(clock.id);
+        setTitle(clock.title);
+        setSegments(clock.segments);
+        setClockCount(clock.clock_count);
+        setUnit(clock.unit || 'day');
+        setEvents((clock.events || []).map(ev => ({ ...ev })));
+    };
+
+    const updateEvent = (idx: number, patch: Partial<ClockEventDef>) =>
+        setEvents(prev => prev.map((ev, i) => (i === idx ? { ...ev, ...patch } : ev)));
+    const removeEvent = (idx: number) => setEvents(prev => prev.filter((_, i) => i !== idx));
+    const addEvent = () => setEvents(prev => [...prev, { id: makeEventId(), at: Math.min(prev.length + 1, maxFilled), title: '', text: '' }]);
+
+    const handleSave = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!user) return;
         setLoading(true);
 
-        const newClock = {
-            title,
-            segments,
-            clock_count: clockCount,
-            filled: 0,
-            is_visible: false,
-            created_by: user.id
-        };
+        const sanitizedEvents = events.map(ev => ({
+            id: ev.id || makeEventId(),
+            at: Math.max(1, Math.min(Math.floor(ev.at) || 1, maxFilled)),
+            title: (ev.title || '').trim() || 'Event',
+            text: (ev.text || '').trim(),
+        }));
+
+        const dayPos = calendar ? getAbsoluteDay(calendar) : 0;
+        const hourPos = calendar ? getElapsedWorldHours(calendar) : 0;
 
         try {
             await ensureFreshSession();
-            const { data, error } = await withTimeout(
-                supabase.from('progress_clocks').insert(newClock).select().single()
-            );
-            if (error) throw error;
-            if (data) {
-                updateLocalClock(data as Clock);
-                setTitle('');
-                setSegments(4);
-                setClockCount(1);
+            let res;
+            if (editingId) {
+                res = await withTimeout(
+                    supabase.from('progress_clocks').update({
+                        title,
+                        segments,
+                        clock_count: clockCount,
+                        unit,
+                        events: sanitizedEvents,
+                    }).eq('id', editingId).select().single(),
+                    5000,
+                    "Clock update timed out."
+                );
+            } else {
+                res = await withTimeout(
+                    supabase.from('progress_clocks').insert({
+                        title,
+                        segments,
+                        clock_count: clockCount,
+                        filled: 0,
+                        unit,
+                        events: sanitizedEvents,
+                        is_visible: false,
+                        created_by: user.id,
+                        last_synced_day: dayPos,
+                        last_synced_hour: hourPos,
+                        auto_tracked: !!calendar,
+                    }).select().single(),
+                    5000,
+                    "Clock creation timed out."
+                );
+            }
+            if (res.error) throw res.error;
+            if (res.data) {
+                updateLocalClock(normalizeClock(res.data));
+                resetForm();
             }
         } catch (err: any) {
             console.error(err);
-            setError({ message: "Error creating clock", details: err });
+            setError({ message: editingId ? "Error updating clock" : "Error creating clock", details: err });
         } finally {
             setLoading(false);
         }
     };
 
     const handleUpdateClock = async (clock: Clock, newFilled: number) => {
+        const clamped = Math.max(0, Math.min(CLOCK_MAX(clock), newFilled));
         try {
             await ensureFreshSession();
             const { error } = await withTimeout(
-                supabase.from('progress_clocks').update({ filled: newFilled }).eq('id', clock.id)
+                supabase.from('progress_clocks').update({ filled: clamped }).eq('id', clock.id),
+                5000,
+                "Clock update timed out."
             );
             if (!error) {
-                updateLocalClock({ ...clock, filled: newFilled });
+                updateLocalClock({ ...clock, filled: clamped });
+                if (clamped > clock.filled) {
+                    const triggered = triggerEventsForAdvance(clock, clock.filled, clamped);
+                    if (triggered.length > 0) fireClockEvents(triggered);
+                }
             } else {
                 setError({ message: "Error updating clock", details: error });
             }
@@ -3234,19 +3315,30 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
     };
 
     return (
-        <Modal isOpen={isOpen} onClose={onClose} title="Progress Clocks" maxWidthClass="max-w-4xl">
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-                {/* Create Section */}
-                <div className="lg:col-span-1 glass-panel p-6 border-white/5 space-y-6">
-                    <h3 className="text-[10px] font-bold uppercase tracking-widest text-dnd-gold mb-4 flex items-center gap-2">
-                        <Icon name="plus" className="w-3 h-3" />
-                        Create New Clock
-                    </h3>
-                    
-                    <form onSubmit={handleCreateClock} className="space-y-4">
+        <Modal isOpen={isOpen} onClose={onClose} title="Progress Clocks" maxWidthClass="max-w-6xl">
+            <div className="grid grid-cols-1 lg:grid-cols-5 gap-8 items-start">
+                {/* Create/Edit Section */}
+                <div className="lg:col-span-2 lg:sticky lg:top-0 glass-panel p-6 border-white/5 space-y-6">
+                    <div className="flex items-center justify-between mb-4">
+                        <h3 className="text-[10px] font-bold uppercase tracking-widest text-dnd-gold flex items-center gap-2">
+                            <Icon name={editingId ? "pencil" : "plus"} className="w-3 h-3" />
+                            {editingId ? 'Edit Clock' : 'Create New Clock'}
+                        </h3>
+                        {editingId && (
+                            <button
+                                type="button"
+                                onClick={resetForm}
+                                className="text-[9px] text-dnd-text/40 hover:text-dnd-gold uppercase tracking-widest font-bold transition-colors"
+                            >
+                                + New
+                            </button>
+                        )}
+                    </div>
+
+                    <form onSubmit={handleSave} className="space-y-4">
                         <div className="space-y-2">
                             <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Purpose</label>
-                            <input 
+                            <input
                                 value={title}
                                 onChange={e => setTitle(e.target.value)}
                                 className="w-full bg-black/20 border border-white/5 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-dnd-gold/50 transition-all font-serif"
@@ -3254,9 +3346,43 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                                 required
                             />
                         </div>
-                        
+
+                        {/* Track unit */}
                         <div className="space-y-2">
-                            <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Size (Segments)</label>
+                            <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Tracks</label>
+                            <div className="grid grid-cols-2 gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setUnit('day')}
+                                    className={cn(
+                                        "py-2.5 rounded-lg border text-xs font-bold uppercase tracking-wider transition-all",
+                                        unit === 'day'
+                                            ? "bg-dnd-gold/20 border-dnd-gold text-dnd-gold shadow-[0_0_10px_rgba(201,173,106,0.1)]"
+                                            : "bg-white/5 border-white/5 text-dnd-text/40 hover:bg-white/10"
+                                    )}
+                                >
+                                    Days
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setUnit('hour')}
+                                    className={cn(
+                                        "py-2.5 rounded-lg border text-xs font-bold uppercase tracking-wider transition-all",
+                                        unit === 'hour'
+                                            ? "bg-sky-900/30 border-sky-500 text-sky-300 shadow-[0_0_10px_rgba(56,189,248,0.1)]"
+                                            : "bg-white/5 border-white/5 text-dnd-text/40 hover:bg-white/10"
+                                    )}
+                                >
+                                    Hours
+                                </button>
+                            </div>
+                            <p className="text-[10px] text-dnd-text/30 italic font-medium -mt-1">
+                                {unit === 'day' ? 'Advances by 1 part each day the world calendar moves forward.' : 'Advances by 1 part each hour the world calendar moves forward.'}
+                            </p>
+                        </div>
+
+                        <div className="space-y-2">
+                            <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Size (Parts)</label>
                             <div className="grid grid-cols-4 gap-2">
                                 {[4, 6, 8, 12].map(size => (
                                     <button
@@ -3265,14 +3391,25 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                                         onClick={() => setSegments(size)}
                                         className={cn(
                                             "py-2 rounded-lg border text-xs font-bold transition-all",
-                                            segments === size 
-                                                ? "bg-dnd-gold/20 border-dnd-gold text-dnd-gold shadow-[0_0_10px_rgba(201,173,106,0.1)]" 
+                                            segments === size
+                                                ? "bg-dnd-gold/20 border-dnd-gold text-dnd-gold shadow-[0_0_10px_rgba(201,173,106,0.1)]"
                                                 : "bg-white/5 border-white/5 text-dnd-text/40 hover:bg-white/10"
                                         )}
                                     >
                                         {size}
                                     </button>
                                 ))}
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <span className="text-[9px] text-dnd-text/30 uppercase tracking-widest font-bold">Custom</span>
+                                <input
+                                    type="number"
+                                    min={1}
+                                    max={60}
+                                    value={segments}
+                                    onChange={e => setSegments(Math.max(1, Math.min(60, parseInt(e.target.value) || 1)))}
+                                    className="flex-1 bg-black/20 border border-white/5 rounded-lg px-3 py-1.5 text-sm text-white focus:outline-none focus:border-dnd-gold/50 transition-all font-bold"
+                                />
                             </div>
                         </div>
 
@@ -3281,7 +3418,7 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                                 <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Clock Circles</label>
                                 <span className="text-xs font-bold text-dnd-gold">{clockCount}</span>
                             </div>
-                            <input 
+                            <input
                                 type="range"
                                 min="1"
                                 max="12"
@@ -3296,18 +3433,77 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                             </div>
                         </div>
 
-                        <button 
-                            type="submit" 
+                        {/* Events */}
+                        <div className="space-y-2">
+                            <div className="flex items-center justify-between">
+                                <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Events</label>
+                                <button
+                                    type="button"
+                                    onClick={addEvent}
+                                    className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/5 hover:bg-dnd-gold/20 hover:text-dnd-gold border border-white/5 text-dnd-text/40 transition-all text-[9px] font-bold uppercase tracking-widest"
+                                >
+                                    <Icon name="plus" className="w-2.5 h-2.5" />
+                                    Add
+                                </button>
+                            </div>
+                            {events.length === 0 ? (
+                                <p className="text-[10px] text-dnd-text/30 italic">No events yet. Events pop up for the DM when the clock reaches that part.</p>
+                            ) : (
+                                <div className="space-y-2">
+                                    {events.map((ev, idx) => (
+                                        <div key={ev.id || idx} className="rounded-xl bg-black/20 border border-white/5 p-2.5 space-y-2">
+                                            <div className="flex items-center gap-1.5">
+                                                <input
+                                                    type="number"
+                                                    min={1}
+                                                    max={Math.max(1, maxFilled)}
+                                                    value={ev.at}
+                                                    onChange={e => updateEvent(idx, { at: parseInt(e.target.value) || 1 })}
+                                                    className="w-12 bg-black/20 border border-white/5 rounded-lg px-1.5 py-1.5 text-sm text-dnd-gold text-center focus:outline-none focus:border-dnd-gold/50 transition-all font-bold"
+                                                    title="Triggers when the clock reaches this part"
+                                                />
+                                                <span className="text-[8px] text-dnd-text/30 uppercase tracking-widest font-bold">part</span>
+                                                <input
+                                                    type="text"
+                                                    value={ev.title}
+                                                    onChange={e => updateEvent(idx, { title: e.target.value })}
+                                                    placeholder="Event title"
+                                                    className="flex-1 min-w-0 bg-black/20 border border-white/5 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-dnd-gold/50 transition-all"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    onClick={() => removeEvent(idx)}
+                                                    className="p-1.5 text-dnd-text/30 hover:text-dnd-red transition-colors"
+                                                    title="Remove event"
+                                                >
+                                                    <Icon name="close" className="w-3 h-3" />
+                                                </button>
+                                            </div>
+                                            <textarea
+                                                value={ev.text}
+                                                onChange={e => updateEvent(idx, { text: e.target.value })}
+                                                placeholder="What happens? Shown to the DM in a pop-up."
+                                                rows={2}
+                                                className="w-full bg-black/20 border border-white/5 rounded-lg px-2.5 py-2 text-xs text-white placeholder-dnd-text/20 focus:outline-none focus:border-dnd-gold/50 transition-all resize-none"
+                                            />
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+
+                        <button
+                            type="submit"
                             disabled={loading || !title}
                             className="w-full py-4 bg-dnd-gold hover:brightness-110 text-white font-bold rounded-xl shadow-lg shadow-dnd-gold/20 transition-all disabled:opacity-50 uppercase tracking-widest text-xs flex items-center justify-center gap-2"
                         >
-                            {loading ? <Icon name="spinner" className="w-4 h-4 animate-spin" /> : <><Icon name="plus" className="w-4 h-4" /> Create Clock</>}
+                            {loading ? <Icon name="spinner" className="w-4 h-4 animate-spin" /> : <><Icon name={editingId ? "check" : "plus"} className="w-4 h-4" /> {editingId ? 'Save Changes' : 'Create Clock'}</>}
                         </button>
                     </form>
                 </div>
 
                 {/* List Section */}
-                <div className="lg:col-span-2 space-y-4 max-h-[60vh] overflow-y-auto pr-2 custom-scrollbar">
+                <div className="lg:col-span-3 space-y-4">
                     {clocks.length === 0 ? (
                         <div className="h-full flex flex-col items-center justify-center text-dnd-text/20 p-12 text-center">
                             <Icon name="clock" className="w-16 h-16 opacity-10 mb-4" />
@@ -3319,24 +3515,42 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                                 <div key={clock.id} className="glass-panel p-5 border-white/5 bg-white/[0.02] hover:bg-white/[0.04] transition-all group relative overflow-hidden">
                                      <div className="flex items-start justify-between gap-4 mb-4">
                                         <div className="flex-1 min-w-0">
-                                            <h4 className="font-serif font-bold text-white text-lg leading-tight truncate" title={clock.title}>
-                                                {clock.title}
-                                            </h4>
+                                            <div className="flex items-center gap-2">
+                                                <span className={cn(
+                                                    "text-[7px] font-black uppercase tracking-widest px-1.5 py-0.5 rounded flex-shrink-0",
+                                                    (clock.unit || 'day') === 'hour' ? 'bg-sky-900/40 text-sky-300' : 'bg-dnd-gold/15 text-dnd-gold/80'
+                                                )}>
+                                                    {(clock.unit || 'day') === 'hour' ? 'Hours' : 'Days'}
+                                                </span>
+                                                <h4 className="font-serif font-bold text-white text-lg leading-tight truncate" title={clock.title}>
+                                                    {clock.title}
+                                                </h4>
+                                            </div>
                                             <p className="text-[10px] text-dnd-text/40 uppercase tracking-widest font-bold mt-1">
                                                 {clock.segments} Segments • {clock.clock_count} {clock.clock_count === 1 ? 'Pie' : 'Pies'}
+                                                {clock.events && clock.events.length > 0 ? ` • ${clock.events.length} ${clock.events.length === 1 ? 'Event' : 'Events'}` : ''}
                                             </p>
                                         </div>
-                                        <button 
-                                            onClick={() => handleDeleteClock(clock.id)}
-                                            className="p-2 rounded-lg bg-dnd-red/10 text-dnd-red opacity-0 group-hover:opacity-100 transition-all hover:bg-dnd-red/20"
-                                        >
-                                            <Icon name="trash" className="w-4 h-4" />
-                                        </button>
+                                        <div className="flex gap-1.5 flex-shrink-0">
+                                            <button
+                                                onClick={() => startEdit(clock)}
+                                                className="p-2 rounded-lg bg-white/5 text-dnd-text/40 opacity-0 group-hover:opacity-100 transition-all hover:text-dnd-gold"
+                                                title="Edit clock"
+                                            >
+                                                <Icon name="pencil" className="w-4 h-4" />
+                                            </button>
+                                            <button
+                                                onClick={() => handleDeleteClock(clock.id)}
+                                                className="p-2 rounded-lg bg-dnd-red/10 text-dnd-red opacity-0 group-hover:opacity-100 transition-all hover:bg-dnd-red/20"
+                                            >
+                                                <Icon name="trash" className="w-4 h-4" />
+                                            </button>
+                                        </div>
                                      </div>
 
                                      <div className="flex flex-col items-center gap-6 py-4">
-                                        <ProgressClock 
-                                            segments={clock.segments} 
+                                        <ProgressClock
+                                            segments={clock.segments}
                                             clockCount={clock.clock_count}
                                             filled={clock.filled}
                                             size={60}
@@ -3346,9 +3560,9 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                                                 handleUpdateClock(clock, next);
                                             }}
                                         />
-                                        
+
                                         <div className="flex items-center gap-2">
-                                            <button 
+                                            <button
                                                 onClick={() => handleUpdateClock(clock, Math.max(0, clock.filled - 1))}
                                                 className="p-2 rounded-full bg-white/5 hover:bg-white/10 text-white transition-all disabled:opacity-20"
                                                 disabled={clock.filled === 0}
@@ -3359,13 +3573,19 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                                                 <span className="text-2xl font-black text-dnd-gold font-serif">{clock.filled}</span>
                                                 <span className="text-sm text-dnd-text/20 font-bold"> / {clock.segments * clock.clock_count}</span>
                                             </div>
-                                            <button 
+                                            <button
                                                 onClick={() => handleUpdateClock(clock, Math.min(clock.segments * clock.clock_count, clock.filled + 1))}
                                                 className="p-2 rounded-full bg-white/5 hover:bg-white/10 text-white transition-all disabled:opacity-20"
                                                 disabled={clock.filled === clock.segments * clock.clock_count}
                                             >
                                                 <Icon name="plus" className="w-4 h-4" />
                                             </button>
+                                        </div>
+
+                                        <div className="text-[9px] text-dnd-text/40 uppercase tracking-widest font-bold">
+                                            {CLOCK_MAX(clock) - clock.filled > 0
+                                                ? `${CLOCK_MAX(clock) - clock.filled} ${(clock.unit || 'day') === 'hour' ? 'hours' : 'days'} to go`
+                                                : 'Complete'}
                                         </div>
                                      </div>
 
@@ -3379,6 +3599,547 @@ export const ClockManagerModal: React.FC<ClockManagerModalProps> = ({ isOpen, on
                     )}
                 </div>
             </div>
+        </Modal>
+    );
+};
+
+// --- WORLD CALENDAR MANAGER MODAL ---
+interface CalendarManagerModalProps {
+    isOpen: boolean;
+    onClose: () => void;
+}
+
+export const CalendarManagerModal: React.FC<CalendarManagerModalProps> = ({ isOpen, onClose }) => {
+    const { user } = useAuth();
+    const { calendar, updateLocalCalendar } = useAppContext();
+
+    // Editable local copy of the calendar
+    const [seasons, setSeasons] = useState<SeasonDef[]>([]);
+    const [months, setMonths] = useState<MonthDef[]>([]);
+    const [dayNames, setDayNames] = useState<string[]>([]);
+    const [dayParts, setDayParts] = useState<DayPartDef[]>([]);
+    const [hoursPerDay, setHoursPerDay] = useState(24);
+    const [currentDay, setCurrentDay] = useState(0);
+    const [currentHour, setCurrentHour] = useState(0);
+    // Campaign start
+    const [startYear, setStartYear] = useState(1);
+    const [startMonth, setStartMonth] = useState(0);
+    const [startDay, setStartDay] = useState(0);
+    const [startHour, setStartHour] = useState(0);
+    const [loading, setLoading] = useState(false);
+    const [savedMsg, setSavedMsg] = useState<{ type: 'success' | 'error', text: string } | null>(null);
+
+    useEffect(() => {
+        if (isOpen) {
+            const base = calendar || DEFAULT_CALENDAR;
+            const seasonTotal = base.seasons.reduce((sum, s) => sum + Math.max(1, Math.floor(s.days) || 1), 0);
+            setSeasons(base.seasons.map(s => ({ ...s })));
+            setMonths(normalizeMonths(base.months, seasonTotal).map(m => ({ ...m })));
+            setDayNames([...base.day_names]);
+            setDayParts(normalizeDayParts(base.day_parts, base.seasons.length, base.hours_per_day).map(p => ({ ...p, start_hours: [...p.start_hours] })));
+            setHoursPerDay(base.hours_per_day);
+            setCurrentDay(base.current_day);
+            setCurrentHour(base.current_hour);
+            const start = base.campaign_start || { year: 1, month: 0, day: 0, hour: 0 };
+            setStartYear(start.year || 1);
+            setStartMonth(start.month ?? 0);
+            setStartDay(start.day ?? 0);
+            setStartHour(start.hour ?? 0);
+            setSavedMsg(null);
+        }
+    }, [isOpen, calendar]);
+
+    const updateSeason = (idx: number, patch: Partial<SeasonDef>) => {
+        setSeasons(prev => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+    };
+
+    const removeSeason = (idx: number) => {
+        setSeasons(prev => prev.filter((_, i) => i !== idx));
+        setDayParts(prev => prev.map(p => ({ ...p, start_hours: p.start_hours.filter((_, i) => i !== idx) })));
+    };
+
+    const addSeason = () => {
+        setSeasons(prev => [...prev, { name: `Season ${prev.length + 1}`, days: 90 }]);
+        setDayParts(prev => prev.map(p => ({ ...p, start_hours: [...p.start_hours, p.start_hours[0] ?? Math.round(hoursPerDay * 0.5)] })));
+    };
+
+    const updateMonth = (idx: number, patch: Partial<MonthDef>) => {
+        setMonths(prev => prev.map((m, i) => (i === idx ? { ...m, ...patch } : m)));
+    };
+
+    const removeMonth = (idx: number) => {
+        setMonths(prev => prev.filter((_, i) => i !== idx));
+        if (startMonth > idx) setStartMonth(startMonth - 1);
+        else if (startMonth === idx) setStartMonth(0);
+    };
+
+    const addMonth = () => {
+        setMonths(prev => [...prev, { name: `Month ${prev.length + 1}`, days: 30 }]);
+    };
+
+    const updateDayName = (idx: number, value: string) => setDayNames(prev => prev.map((n, i) => (i === idx ? value : n)));
+    const removeDayName = (idx: number) => setDayNames(prev => prev.filter((_, i) => i !== idx));
+    const addDayName = () => setDayNames(prev => [...prev, `Day ${prev.length + 1}`]);
+
+    const updateDayPartName = (idx: number, value: string) => setDayParts(prev => prev.map((p, i) => (i === idx ? { ...p, name: value } : p)));
+    const removeDayPart = (idx: number) => setDayParts(prev => prev.filter((_, i) => i !== idx));
+    const addDayPart = () => setDayParts(prev => [...prev, { name: `Part ${prev.length + 1}`, start_hours: seasons.map(() => Math.round(hoursPerDay * 0.5)) }]);
+    const updateDayPartHour = (partIdx: number, seasonIdx: number, raw: number) => {
+        const val = Number.isFinite(raw) ? raw : 0;
+        const clamped = Math.max(0, Math.min(hoursPerDay - 1, val));
+        setDayParts(prev => prev.map((p, i) => (i === partIdx ? { ...p, start_hours: p.start_hours.map((h, j) => (j === seasonIdx ? clamped : h)) } : p)));
+    };
+
+    // Live preview of how the current date will render
+    const previewCal: WorldCalendar = sanitizeCalendar({
+        ...(calendar || DEFAULT_CALENDAR),
+        seasons, months, day_names: dayNames, day_parts: dayParts, hours_per_day: hoursPerDay,
+        campaign_start: { year: startYear, month: startMonth, day: startDay, hour: startHour },
+        current_hour: currentHour, current_day: currentDay,
+    });
+    const previewSeason = previewCal.seasons[getSeasonIndex(previewCal)];
+    const previewPart = getCurrentDayPart(previewCal);
+    const previewStartSeason = previewCal.seasons[getSeasonIndex({ ...previewCal, current_day: 0, current_hour: 0 })]?.name;
+    const startMonthName = months[Math.max(0, Math.min(startMonth, Math.max(0, months.length - 1)))]?.name;
+    const startHourLabel = hoursPerDay === 24
+        ? `${String(Math.max(0, Math.min(hoursPerDay - 1, startHour))).padStart(2, '0')}:00`
+        : `Hour ${Math.max(0, Math.min(hoursPerDay - 1, startHour)) + 1}`;
+
+    const handleSave = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!user) return;
+        setLoading(true);
+        setSavedMsg(null);
+
+        const sanitized = sanitizeCalendar({
+            ...(calendar || DEFAULT_CALENDAR),
+            seasons, months, day_names: dayNames, day_parts: dayParts, hours_per_day: hoursPerDay,
+            campaign_start: { year: startYear, month: startMonth, day: startDay, hour: startHour },
+            current_hour: currentHour, current_day: currentDay,
+        });
+
+        const dbPayload: any = {
+            seasons: sanitized.seasons,
+            months: sanitized.months,
+            day_names: sanitized.day_names,
+            day_parts: sanitized.day_parts,
+            campaign_start: sanitized.campaign_start,
+            hours_per_day: sanitized.hours_per_day,
+            current_hour: sanitized.current_hour,
+            current_day: sanitized.current_day,
+        };
+
+        try {
+            await ensureFreshSession();
+            const res = sanitized.id
+                ? await withTimeout(
+                    supabase.from('world_calendar').update(dbPayload).eq('id', sanitized.id).select().single(),
+                    6000,
+                    "Calendar synchronisation timed out."
+                  )
+                : await withTimeout(
+                    supabase.from('world_calendar').insert(dbPayload).select().single(),
+                    6000,
+                    "Calendar synchronisation timed out."
+                  );
+
+            if (res.error) throw res.error;
+            if (res.data) {
+                const savedSeasons = typeof res.data.seasons === 'string' ? JSON.parse(res.data.seasons) : (res.data.seasons || []);
+                const savedSeasonTotal = (savedSeasons || []).reduce((sum: number, s: any) => sum + Math.max(1, Math.floor(s.days) || 1), 0);
+                const saved: WorldCalendar = {
+                    id: res.data.id,
+                    seasons: savedSeasons,
+                    months: normalizeMonths(
+                        typeof res.data.months === 'string' ? JSON.parse(res.data.months) : (res.data.months || null),
+                        savedSeasonTotal
+                    ),
+                    day_names: typeof res.data.day_names === 'string' ? JSON.parse(res.data.day_names) : (res.data.day_names || []),
+                    day_parts: normalizeDayParts(
+                        typeof res.data.day_parts === 'string' ? JSON.parse(res.data.day_parts) : (res.data.day_parts || []),
+                        savedSeasons.length,
+                        res.data.hours_per_day
+                    ),
+                    campaign_start: typeof res.data.campaign_start === 'string'
+                        ? JSON.parse(res.data.campaign_start)
+                        : (res.data.campaign_start || { year: 1, month: 0, day: 0, hour: 0 }),
+                    hours_per_day: res.data.hours_per_day,
+                    current_hour: res.data.current_hour,
+                    current_day: res.data.current_day,
+                    created_at: res.data.created_at,
+                    updated_at: res.data.updated_at,
+                };
+                updateLocalCalendar(saved);
+                // Re-sync form with the persisted row (so future edits carry the id)
+                setSeasons(saved.seasons.map(s => ({ ...s })));
+                setMonths(saved.months.map(m => ({ ...m })));
+                setDayNames([...saved.day_names]);
+                setDayParts(saved.day_parts.map(p => ({ ...p, start_hours: [...p.start_hours] })));
+                setHoursPerDay(saved.hours_per_day);
+                setCurrentDay(saved.current_day);
+                setCurrentHour(saved.current_hour);
+                setStartYear(saved.campaign_start.year);
+                setStartMonth(saved.campaign_start.month);
+                setStartDay(saved.campaign_start.day);
+                setStartHour(saved.campaign_start.hour);
+                setSavedMsg({ type: 'success', text: 'The world calendar has been woven into existence.' });
+            }
+        } catch (err: any) {
+            console.error(err);
+            setSavedMsg({ type: 'error', text: err.message || "Failed to save the world calendar." });
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    return (
+        <Modal isOpen={isOpen} onClose={onClose} title="World Calendar" maxWidthClass="max-w-4xl">
+            <form onSubmit={handleSave} className="space-y-8">
+                {/* Seasons */}
+                <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                        <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Seasons of the Year</label>
+                        <button
+                            type="button"
+                            onClick={addSeason}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-dnd-gold/20 hover:text-dnd-gold border border-white/5 hover:border-dnd-gold/30 text-dnd-text/40 transition-all text-[10px] font-bold uppercase tracking-widest"
+                        >
+                            <Icon name="plus" className="w-3 h-3" />
+                            Add Season
+                        </button>
+                    </div>
+                    <div className="space-y-2">
+                        {seasons.map((season, idx) => (
+                            <div key={idx} className="flex items-center gap-2">
+                                <input
+                                    type="text"
+                                    value={season.name}
+                                    onChange={e => updateSeason(idx, { name: e.target.value })}
+                                    placeholder="Season name"
+                                    className="flex-1 bg-black/20 border border-white/5 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-dnd-gold/50 transition-all"
+                                />
+                                <div className="flex items-center gap-1.5 bg-black/20 border border-white/5 rounded-xl px-3 py-2.5">
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        value={season.days}
+                                        onChange={e => updateSeason(idx, { days: e.target.value === '' ? 0 : parseInt(e.target.value, 10) })}
+                                        className="w-16 bg-transparent text-sm text-white focus:outline-none text-right font-bold"
+                                    />
+                                    <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">days</span>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => removeSeason(idx)}
+                                    disabled={seasons.length <= 1}
+                                    className="p-2 rounded-lg bg-white/5 hover:bg-dnd-red/20 text-dnd-text/30 hover:text-dnd-red transition-all disabled:opacity-20 disabled:cursor-not-allowed"
+                                    title="Remove season"
+                                >
+                                    <Icon name="trash" className="w-4 h-4" />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+                    <p className="text-[10px] text-dnd-text/30 italic font-medium">The day counter advances into the next season once a season's day count is spent, then wraps back to the first.</p>
+                </div>
+
+                {/* Months */}
+                <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                        <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Months of the Year</label>
+                        <button
+                            type="button"
+                            onClick={addMonth}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-dnd-gold/20 hover:text-dnd-gold border border-white/5 hover:border-dnd-gold/30 text-dnd-text/40 transition-all text-[10px] font-bold uppercase tracking-widest"
+                        >
+                            <Icon name="plus" className="w-3 h-3" />
+                            Add Month
+                        </button>
+                    </div>
+                    <div className="space-y-2">
+                        {months.map((month, idx) => (
+                            <div key={idx} className="flex items-center gap-2">
+                                <input
+                                    type="text"
+                                    value={month.name}
+                                    onChange={e => updateMonth(idx, { name: e.target.value })}
+                                    placeholder="Month name"
+                                    className="flex-1 bg-black/20 border border-white/5 rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-dnd-gold/50 transition-all"
+                                />
+                                <div className="flex items-center gap-1.5 bg-black/20 border border-white/5 rounded-xl px-3 py-2.5">
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        value={month.days}
+                                        onChange={e => updateMonth(idx, { days: e.target.value === '' ? 0 : parseInt(e.target.value, 10) })}
+                                        className="w-16 bg-transparent text-sm text-white focus:outline-none text-right font-bold"
+                                    />
+                                    <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">days</span>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => removeMonth(idx)}
+                                    disabled={months.length <= 1}
+                                    className="p-2 rounded-lg bg-white/5 hover:bg-dnd-red/20 text-dnd-text/30 hover:text-dnd-red transition-all disabled:opacity-20 disabled:cursor-not-allowed"
+                                    title="Remove month"
+                                >
+                                    <Icon name="trash" className="w-4 h-4" />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+                    <p className="text-[10px] text-dnd-text/30 italic font-medium">Month lengths are kept aligned with the total year length (the seasons' day counts); the final month absorbs any difference.</p>
+                </div>
+
+                {/* Weekday names */}
+                <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                        <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Names of the Days</label>
+                        <button
+                            type="button"
+                            onClick={addDayName}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-dnd-gold/20 hover:text-dnd-gold border border-white/5 hover:border-dnd-gold/30 text-dnd-text/40 transition-all text-[10px] font-bold uppercase tracking-widest"
+                        >
+                            <Icon name="plus" className="w-3 h-3" />
+                            Add Day
+                        </button>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                        {dayNames.map((name, idx) => (
+                            <div key={idx} className="flex items-center gap-1 rounded-xl bg-black/20 border border-white/5 pl-3 pr-1 py-1">
+                                <input
+                                    type="text"
+                                    value={name}
+                                    onChange={e => updateDayName(idx, e.target.value)}
+                                    className="bg-transparent w-24 text-sm text-white focus:outline-none font-medium"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => removeDayName(idx)}
+                                    disabled={dayNames.length <= 1}
+                                    className="p-1 text-dnd-text/30 hover:text-dnd-red transition-all disabled:opacity-20 disabled:cursor-not-allowed"
+                                    title="Remove day name"
+                                >
+                                    <Icon name="close" className="w-3 h-3" />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+                    <p className="text-[10px] text-dnd-text/30 italic font-medium">Day names cycle continuously, regardless of season boundaries.</p>
+                </div>
+
+                {/* Day parts (stages of the day) */}
+                <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                        <label className="text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Stages of the Day</label>
+                        <button
+                            type="button"
+                            onClick={addDayPart}
+                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-dnd-gold/20 hover:text-dnd-gold border border-white/5 hover:border-dnd-gold/30 text-dnd-text/40 transition-all text-[10px] font-bold uppercase tracking-widest"
+                        >
+                            <Icon name="plus" className="w-3 h-3" />
+                            Add Stage
+                        </button>
+                    </div>
+                    <div className="rounded-2xl border border-white/5 bg-black/10 p-3 overflow-x-auto">
+                        <div className="grid gap-2 items-center" style={{ gridTemplateColumns: `minmax(9rem, 1fr) repeat(${seasons.length}, 4rem)` }}>
+                            <span className="text-[9px] font-bold uppercase tracking-widest text-dnd-text/30">Part</span>
+                            {seasons.map((s, i) => (
+                                <span key={i} className="text-[9px] font-bold uppercase tracking-widest text-dnd-text/30 text-center truncate" title={s.name}>
+                                    {s.name}
+                                </span>
+                            ))}
+                            {dayParts.map((part, pIdx) => (
+                                <React.Fragment key={pIdx}>
+                                    <div className="flex items-center gap-1 min-w-0">
+                                        <input
+                                            type="text"
+                                            value={part.name}
+                                            onChange={e => updateDayPartName(pIdx, e.target.value)}
+                                            placeholder="Stage name"
+                                            className="flex-1 bg-black/20 border border-white/5 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-dnd-gold/50 transition-all min-w-0"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => removeDayPart(pIdx)}
+                                            disabled={dayParts.length <= 1}
+                                            className="p-1 text-dnd-text/30 hover:text-dnd-red transition-all disabled:opacity-20 disabled:cursor-not-allowed"
+                                            title="Remove stage"
+                                        >
+                                            <Icon name="close" className="w-3 h-3" />
+                                        </button>
+                                    </div>
+                                    {part.start_hours.map((h, sIdx) => (
+                                        <input
+                                            key={sIdx}
+                                            type="number"
+                                            min={0}
+                                            max={Math.max(0, hoursPerDay - 1)}
+                                            value={h}
+                                            onChange={e => updateDayPartHour(pIdx, sIdx, parseInt(e.target.value))}
+                                            className="w-full bg-black/20 border border-white/5 rounded-lg px-1 py-2 text-xs text-white text-center focus:outline-none focus:border-dnd-gold/50 transition-all"
+                                            title={`${part.name} starts at this hour of ${seasons[sIdx]?.name || 'the season'}`}
+                                        />
+                                    ))}
+                                </React.Fragment>
+                            ))}
+                        </div>
+                    </div>
+                    <p className="text-[10px] text-dnd-text/30 italic font-medium">Each stage runs from its start hour until the next stage begins; the final stage wraps into the next day's first stage. Set different start hours per season — dawn comes earlier in summer than winter.</p>
+                </div>
+
+                {/* Hours per day */}
+                <div className="space-y-3">
+                    <label className="block text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Hours in a Day</label>
+                    <div className="flex items-center gap-4">
+                        <input
+                            type="number"
+                            min={1}
+                            max={48}
+                            value={hoursPerDay}
+                            onChange={e => setHoursPerDay(parseInt(e.target.value) || 1)}
+                            className="w-28 rounded-2xl border border-white/5 bg-black/20 px-5 py-3 text-white font-bold focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner"
+                        />
+                        <p className="text-[10px] text-dnd-text/30 italic font-medium">When a day has 24 hours, time is displayed as HH:00.</p>
+                    </div>
+                </div>
+
+                {/* Campaign start */}
+                <div className="space-y-3">
+                    <label className="block text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Campaign Start</label>
+                    <p className="text-[10px] text-dnd-text/30 italic font-medium -mt-1">The campaign does not begin on day one of a new year — set the date and time it actually started. The current date counts forward from here.</p>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div className="space-y-2">
+                            <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">Year</span>
+                            <input
+                                type="number"
+                                min={1}
+                                value={startYear}
+                                onChange={e => setStartYear(Math.max(1, parseInt(e.target.value) || 1))}
+                                className="w-full rounded-2xl border border-white/5 bg-black/20 px-4 py-3 text-white font-bold focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner"
+                            />
+                        </div>
+                        <div className="space-y-2">
+                            <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">Month</span>
+                            <select
+                                value={startMonth}
+                                onChange={e => setStartMonth(parseInt(e.target.value))}
+                                className="w-full rounded-2xl border border-white/5 bg-black/20 px-4 py-3 text-sm text-white focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner font-bold"
+                            >
+                                {months.map((m, i) => (
+                                    <option key={i} value={i}>{m.name}</option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="space-y-2">
+                            <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">Day of Month</span>
+                            <input
+                                type="number"
+                                min={1}
+                                max={Math.max(1, months[Math.max(0, Math.min(startMonth, months.length - 1))]?.days || 1)}
+                                value={startDay + 1}
+                                onChange={e => setStartDay(Math.max(0, (parseInt(e.target.value) || 1) - 1))}
+                                className="w-full rounded-2xl border border-white/5 bg-black/20 px-4 py-3 text-white font-bold focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner"
+                            />
+                        </div>
+                        <div className="space-y-2">
+                            <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">Hour (0 = first)</span>
+                            <input
+                                type="number"
+                                min={0}
+                                max={Math.max(0, hoursPerDay - 1)}
+                                value={startHour}
+                                onChange={e => setStartHour(Math.max(0, parseInt(e.target.value) || 0))}
+                                className="w-full rounded-2xl border border-white/5 bg-black/20 px-4 py-3 text-white font-bold focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner"
+                            />
+                        </div>
+                    </div>
+                    <p className="text-[10px] text-dnd-text/40 font-medium">
+                        {startMonthName ? `Begins on ${startMonthName} ${startDay + 1}, Year ${startYear} at ${startHourLabel}` : ''}
+                        {previewStartSeason ? ` — mid-${previewStartSeason}` : ''}.
+                    </p>
+                </div>
+
+                {/* Current date */}
+                <div className="space-y-3">
+                    <label className="block text-[10px] uppercase tracking-widest text-dnd-text/40 font-bold">Current Campaign Date</label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div className="space-y-2">
+                            <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">Days elapsed into campaign (0 = start day)</span>
+                            <input
+                                type="number"
+                                min={0}
+                                value={currentDay}
+                                onChange={e => setCurrentDay(Math.max(0, parseInt(e.target.value) || 0))}
+                                className="w-full rounded-2xl border border-white/5 bg-black/20 px-5 py-3 text-white font-bold focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner"
+                            />
+                        </div>
+                        <div className="space-y-2">
+                            <span className="text-[9px] text-dnd-text/30 font-bold uppercase tracking-widest">Hours elapsed since start hour</span>
+                            <input
+                                type="number"
+                                min={0}
+                                max={Math.max(1, hoursPerDay - 1)}
+                                value={currentHour}
+                                onChange={e => setCurrentHour(Math.max(0, parseInt(e.target.value) || 0))}
+                                className="w-full rounded-2xl border border-white/5 bg-black/20 px-5 py-3 text-white font-bold focus:outline-none focus:border-dnd-gold/50 transition-all shadow-inner"
+                            />
+                        </div>
+                    </div>
+                </div>
+
+                {/* Live preview */}
+                <div className="rounded-2xl border border-dnd-gold/15 bg-gradient-to-b from-dnd-gold/10 to-transparent p-5 relative overflow-hidden">
+                    <div className="absolute -top-6 -right-6 opacity-[0.04] pointer-events-none">
+                        <Icon name="calendar" className="w-28 h-28" />
+                    </div>
+                    <h4 className="text-[10px] font-bold uppercase tracking-widest text-dnd-gold mb-4 flex items-center gap-2">
+                        <Icon name="calendar" className="w-3.5 h-3.5" />
+                        Chronicle Preview
+                    </h4>
+                    <div className="flex items-end justify-between gap-4">
+                        <div className="min-w-0">
+                            <div className="text-3xl font-serif font-black text-dnd-gold truncate">{previewSeason?.name || '—'}</div>
+                            <div className="text-xs text-dnd-text/60 font-bold mt-1 truncate">
+                                {getWeekdayName(previewCal)}, {getMonthName(previewCal)} {getDayOfMonth(previewCal)}
+                                {previewSeason ? `, Day ${getDayOfSeason(previewCal)} of ${previewSeason.name}` : ''}
+                            </div>
+                            <div className="text-[10px] text-dnd-text/40 uppercase tracking-widest font-bold mt-1">
+                                Year {getYearNumber(previewCal)} • Campaign Day {previewCal.current_day + 1}
+                            </div>
+                        </div>
+                        <div className="text-right flex-shrink-0">
+                            <div className="text-2xl font-black text-white font-serif">{previewPart ? `${previewPart.name} · ` : ''}{formatTime(previewCal)}</div>
+                            <div className="text-[10px] text-dnd-text/40 uppercase tracking-widest font-bold mt-1">{totalDaysInYear(previewCal)} days per year</div>
+                        </div>
+                    </div>
+                    {startMonthName && (
+                        <div className="mt-3 pt-2 border-t border-white/10 text-[10px] text-dnd-text/40 font-bold">
+                            Campaign began: {startMonthName} {startDay + 1}, Year {startYear} at {startHourLabel}{previewStartSeason ? ` · ${previewStartSeason}` : ''}
+                        </div>
+                    )}
+                </div>
+
+                {/* Save bar */}
+                <div className="flex items-center justify-between gap-4 pt-4 border-t border-white/5">
+                    <div className="min-w-0">
+                        {savedMsg && (
+                            <p className={cn("text-xs font-bold truncate", savedMsg.type === 'success' ? 'text-green-400' : 'text-dnd-red')}>
+                                {savedMsg.text}
+                            </p>
+                        )}
+                    </div>
+                    <div className="flex gap-3 flex-shrink-0">
+                        <button type="button" onClick={onClose} className="text-dnd-text/40 hover:text-white px-6 py-3 rounded-2xl text-xs font-bold uppercase tracking-widest transition-all">
+                            Cancel
+                        </button>
+                        <button type="submit" disabled={loading} className="bg-dnd-gold hover:brightness-110 text-white font-bold px-8 py-3 rounded-2xl shadow-xl shadow-dnd-gold/20 transition-all disabled:opacity-50 uppercase tracking-widest text-xs flex items-center gap-2">
+                            {loading ? <Icon name="spinner" className="w-4 h-4 animate-spin" /> : <Icon name="calendar" className="w-4 h-4" />}
+                            Save Calendar
+                        </button>
+                    </div>
+                </div>
+            </form>
         </Modal>
     );
 };

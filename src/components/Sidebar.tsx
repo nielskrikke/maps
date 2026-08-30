@@ -1,11 +1,13 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../App';
-import { supabase } from '../services/supabase';
+import { supabase, ensureFreshSession, withTimeout } from '../services/supabase';
 import { useAppContext } from '../contexts/AppContext';
-import { Map as MapType, MapTypeEnum, Pin, Character, WikiPage } from '../types';
+import { Map as MapType, MapTypeEnum, Pin, Character, WikiPage, WorldCalendar } from '../types';
 import { Icon } from './Icons';
 import { cn } from '../lib/utils';
+import { advanceHour, rewindHour, advanceDay, rewindDay, getSeasonIndex, getWeekdayName, getYearNumber, formatTime, getCurrentDayPart, getMonthName, getDayOfMonth } from '../lib/calendar';
+import { triggerEventsForAdvance } from '../lib/clock';
 
 interface SidebarProps {
     selectedMap: MapType | null;
@@ -32,8 +34,31 @@ const Sidebar: React.FC<SidebarProps> = ({
     const { user, signOut } = useAuth();
     const { 
         maps, pins, pinTypes, characters, wikiPages, clocks, updateLocalClock, isPlayerView, setIsPlayerView,
-        expandedWikiSection, setExpandedWikiSection 
+        expandedWikiSection, setExpandedWikiSection, calendar, updateLocalCalendar, setError, fireClockEvents 
     } = useAppContext();
+
+    const handleCalendarAdvance = async (next: WorldCalendar) => {
+        if (!calendar?.id) return;
+        try {
+            await ensureFreshSession();
+            const { error } = await withTimeout(
+                supabase.from('world_calendar').update({
+                    current_hour: next.current_hour,
+                    current_day: next.current_day,
+                }).eq('id', calendar.id),
+                5000,
+                "Calendar synchronisation timed out."
+            );
+            if (error) {
+                setError({ message: "Error updating world calendar", details: error });
+            } else {
+                updateLocalCalendar(next);
+            }
+        } catch (err: any) {
+            console.error("Exception updating world calendar:", err);
+            setError({ message: "Error updating world calendar", details: err });
+        }
+    };
 
     const handleIncrementClock = async (clock: any, e: React.MouseEvent) => {
         e.stopPropagation();
@@ -43,6 +68,8 @@ const Sidebar: React.FC<SidebarProps> = ({
         const { error } = await supabase.from('progress_clocks').update({ filled: next }).eq('id', clock.id);
         if (!error) {
             updateLocalClock({ ...clock, filled: next });
+            const triggered = triggerEventsForAdvance(clock, clock.filled, next);
+            if (triggered.length > 0) fireClockEvents(triggered);
         }
     };
     const [expandedMapIds, setExpandedMapIds] = useState<Set<string>>(new Set());
@@ -345,6 +372,53 @@ const Sidebar: React.FC<SidebarProps> = ({
                 </button>
             </div>
 
+            {/* World Calendar */}
+            {calendar ? (
+                <div className="mt-3 rounded-xl border border-dnd-gold/10 bg-dnd-gold/[0.05] px-3 py-2 relative overflow-hidden z-10">
+                    <div className="text-sm font-serif font-bold text-dnd-gold leading-tight truncate">
+                        {(() => { const p = getCurrentDayPart(calendar); return p ? `${p.name} · ` : ''; })()}{formatTime(calendar)}
+                    </div>
+                    <div className="text-[11px] text-dnd-text/70 font-semibold mt-0.5 truncate">
+                        {getMonthName(calendar)} {getDayOfMonth(calendar)}{(() => { const s = calendar.seasons[getSeasonIndex(calendar)]?.name; return s ? `, ${s}` : ''; })()}
+                    </div>
+                    <div className="text-[9px] text-dnd-text/40 uppercase tracking-widest font-bold mt-0.5 truncate">
+                        {getWeekdayName(calendar)} • Year {getYearNumber(calendar)} • Day {calendar.current_day + 1}
+                    </div>
+
+                    {user?.profile.role === 'DM' && !isPlayerView && (
+                        <div className="mt-2 pt-2 border-t border-white/10 grid grid-cols-2 gap-2">
+                            <div className="flex items-center justify-between gap-1 rounded-lg bg-black/20 border border-white/5 px-1.5 py-1">
+                                <button onClick={() => handleCalendarAdvance(rewindHour(calendar))} className="p-1 text-dnd-text/40 hover:text-dnd-gold transition-colors" title="Rewind 1 hour">
+                                    <Icon name="minus" className="w-3 h-3" />
+                                </button>
+                                <span className="text-[8px] font-bold uppercase tracking-widest text-dnd-text/50">Hour</span>
+                                <button onClick={() => handleCalendarAdvance(advanceHour(calendar))} className="p-1 text-dnd-text/40 hover:text-dnd-gold transition-colors" title="Advance 1 hour">
+                                    <Icon name="plus" className="w-3 h-3" />
+                                </button>
+                            </div>
+                            <div className="flex items-center justify-between gap-1 rounded-lg bg-black/20 border border-white/5 px-1.5 py-1">
+                                <button onClick={() => handleCalendarAdvance(rewindDay(calendar))} className="p-1 text-dnd-text/40 hover:text-dnd-gold transition-colors" title="Rewind 1 day">
+                                    <Icon name="minus" className="w-3 h-3" />
+                                </button>
+                                <span className="text-[8px] font-bold uppercase tracking-widest text-dnd-text/50">Day</span>
+                                <button onClick={() => handleCalendarAdvance(advanceDay(calendar))} className="p-1 text-dnd-text/40 hover:text-dnd-gold transition-colors" title="Advance 1 day">
+                                    <Icon name="plus" className="w-3 h-3" />
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            ) : user?.profile.role === 'DM' && !isPlayerView ? (
+                <button 
+                    onClick={onDMToolsOpen}
+                    className="mt-3 w-full rounded-xl border border-dashed border-white/10 p-2.5 text-left relative z-10 hover:border-dnd-gold/30 transition-all group"
+                >
+                    <p className="text-[10px] text-dnd-text/30 italic font-medium leading-relaxed group-hover:text-dnd-text/50 transition-colors">
+                        No world calendar yet. Build your seasons, days and hours in <span className="text-dnd-gold/70 font-bold not-italic">DM Tools → World Calendar</span>.
+                    </p>
+                </button>
+            ) : null}
+
             {/* Wiki Search Bar */}
             {currentView === 'wiki' && (
                 <div 
@@ -580,8 +654,16 @@ const Sidebar: React.FC<SidebarProps> = ({
                                 title={`Click to increment: ${clock.filled}/${clock.segments * clock.clock_count}`}
                             >
                                 <div className="flex items-center justify-between gap-2">
-                                    <span className="text-[10px] font-serif font-bold text-white/90 truncate flex-1 group-hover/clock:text-dnd-gold transition-colors">
-                                        {clock.title}
+                                    <span className="flex items-center gap-1.5 min-w-0">
+                                        <span className={cn(
+                                            "text-[7px] font-black uppercase tracking-widest px-1.5 py-0.5 rounded flex-shrink-0",
+                                            (clock.unit || 'day') === 'hour' ? 'bg-sky-900/40 text-sky-300' : 'bg-dnd-gold/15 text-dnd-gold/80'
+                                        )}>
+                                            {(clock.unit || 'day') === 'hour' ? 'Hrs' : 'Days'}
+                                        </span>
+                                        <span className="text-[10px] font-serif font-bold text-white/90 truncate group-hover/clock:text-dnd-gold transition-colors">
+                                            {clock.title}
+                                        </span>
                                     </span>
                                     <span className="text-[8px] font-bold text-dnd-text/30 group-hover/clock:text-dnd-gold/60 transition-colors">
                                         {clock.filled}/{clock.segments * clock.clock_count}
@@ -640,7 +722,6 @@ const Sidebar: React.FC<SidebarProps> = ({
                         </div>
                         <div className="min-w-0 flex-1">
                             <p className="font-bold truncate text-xs text-white group-hover:text-dnd-gold transition-colors font-serif">Faction Diplomacy</p>
-                            <p className="text-[8px] text-dnd-text/40 uppercase tracking-widest font-bold">Reputation Engine</p>
                         </div>
                         <Icon name="chevron-right" className="w-3.5 h-3.5 text-dnd-text/20 group-hover:text-dnd-gold transition-all" />
                     </button>

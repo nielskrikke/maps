@@ -1,5 +1,5 @@
 import React, { createContext, useContext } from 'react';
-import { Map as MapType, Pin, PinType, Character, WikiPage, MapLabel, Clock, Faction, FactionMatrix } from '../types';
+import { Map as MapType, Pin, PinType, Character, WikiPage, MapLabel, Clock, Faction, FactionMatrix, WorldCalendar, ClockEventTriggered, ClockEventNotification } from '../types';
 
 export type AppContextType = {
     maps: MapType[];
@@ -11,6 +11,7 @@ export type AppContextType = {
     wikiPages: WikiPage[];
     factions: Faction[];
     factionMatrix: FactionMatrix;
+    calendar: WorldCalendar | null;
     isPlayerView: boolean;
     error: { message: string; details?: any } | null;
     setError: (error: { message: string; details?: any } | null) => void;
@@ -25,9 +26,13 @@ export type AppContextType = {
     updateLocalWikiPage: (page: WikiPage) => void;
     updateLocalFaction: (faction: Faction) => void;
     updateLocalFactionMatrix: (matrix: FactionMatrix) => void;
+    updateLocalCalendar: (calendar: WorldCalendar) => void;
     removeLocalItem: (type: 'map'|'pin'|'character'|'pintype'|'wikipage'|'label'|'clock'|'faction', id: string) => void;
     expandedWikiSection: 'wiki' | 'characters' | 'locations';
     setExpandedWikiSection: (section: 'wiki' | 'characters' | 'locations') => void;
+    clockEventNotifications: ClockEventNotification[];
+    fireClockEvents: (events: ClockEventTriggered[]) => void;
+    dismissClockEvent: (id: string) => void;
 };
 
 export const AppContext = createContext<AppContextType | null>(null);

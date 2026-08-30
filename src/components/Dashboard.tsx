@@ -1,16 +1,18 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../App';
-import { Map as MapType, Pin, PinType, Character, WikiPage, MapLabel, Clock, Faction, FactionMatrix } from '../types';
+import { Map as MapType, Pin, PinType, Character, WikiPage, MapLabel, Clock, Faction, FactionMatrix, WorldCalendar, ClockEventTriggered, ClockEventNotification } from '../types';
 import { supabase, ensureFreshSession, withTimeout } from '../services/supabase';
 import Sidebar from './Sidebar';
 import MapViewer from './MapViewer';
 import PinDetails from './PinDetails';
 import Wiki from './Wiki';
-import { MapManagerModal, PinEditorModal, PinTypeManagerModal, PlayerManagerModal, CharacterManagerModal, DMToolsModal, UserSettingsModal, WikiPageManagerModal, LabelEditorModal, ClockManagerModal } from './Modals';
+import { MapManagerModal, PinEditorModal, PinTypeManagerModal, PlayerManagerModal, CharacterManagerModal, DMToolsModal, UserSettingsModal, WikiPageManagerModal, LabelEditorModal, ClockManagerModal, CalendarManagerModal } from './Modals';
 import { FactionManagerModal } from './FactionManagerModal';
 import { Icon } from './Icons';
 import { AppContext } from '../contexts/AppContext';
+import { normalizeDayParts, normalizeMonths, getAbsoluteDay, getElapsedWorldHours } from '../lib/calendar';
+import { normalizeClock, advanceClock, getClockPosition } from '../lib/clock';
 
 const Dashboard: React.FC = () => {
     const { user, signOut } = useAuth();
@@ -23,6 +25,8 @@ const Dashboard: React.FC = () => {
     const [wikiPages, setWikiPages] = useState<WikiPage[]>([]);
     const [factions, setFactions] = useState<Faction[]>([]);
     const [factionMatrix, setFactionMatrix] = useState<FactionMatrix>({});
+    const [calendar, setCalendar] = useState<WorldCalendar | null>(null);
+    const [clockEventNotifications, setClockEventNotifications] = useState<ClockEventNotification[]>([]);
     const [error, setError] = useState<{ message: string; details?: any } | null>(null);
     
     // View State
@@ -51,6 +55,7 @@ const Dashboard: React.FC = () => {
     const [isWikiPageManagerOpen, setWikiPageManagerOpen] = useState(false);
     const [isWikiPageTypeManagerOpen, setWikiPageTypeManagerOpen] = useState(false);
     const [isClockManagerOpen, setClockManagerOpen] = useState(false);
+    const [isCalendarManagerOpen, setCalendarManagerOpen] = useState(false);
     const [isFactionManagerOpen, setFactionManagerOpen] = useState(false);
     const [isUserSettingsOpen, setUserSettingsOpen] = useState(false);
     const [editingPin, setEditingPin] = useState<Partial<Pin> | null>(null);
@@ -130,7 +135,7 @@ const Dashboard: React.FC = () => {
             if (charsRes.data) setCharacters(charsRes.data as Character[]);
             if (wikiPagesRes.data) setWikiPages(wikiPagesRes.data as WikiPage[]);
             if (labelsRes.data) setLabels(labelsRes.data as MapLabel[]);
-            if (clocksRes && clocksRes.data) setClocks(clocksRes.data as Clock[]);
+            if (clocksRes && clocksRes.data) setClocks((clocksRes.data as any[]).map(normalizeClock));
 
             // Factions fetching with dual storage / dynamic local cache sync
             let fetchedFactions: Faction[] = [];
@@ -185,6 +190,51 @@ const Dashboard: React.FC = () => {
                     }
                 }
             }
+
+            // World calendar fetching with dual storage / dynamic local cache sync
+            let fetchedCalendar: WorldCalendar | null = null;
+            try {
+                const calendarRes = await supabase.from('world_calendar').select('*').limit(1);
+                if (calendarRes.error) {
+                    console.warn("World calendar table query returned error, falling back to localStorage:", calendarRes.error.message);
+                    throw calendarRes.error;
+                }
+                if (calendarRes.data && calendarRes.data.length > 0) {
+                    const row = calendarRes.data[0];
+                    const parsedSeasons = typeof row.seasons === 'string' ? JSON.parse(row.seasons) : (row.seasons || []);
+                    const parsedDayNames = typeof row.day_names === 'string' ? JSON.parse(row.day_names) : (row.day_names || []);
+                    const parsedDayParts = typeof row.day_parts === 'string' ? JSON.parse(row.day_parts) : (row.day_parts || []);
+                    const parsedMonths = typeof row.months === 'string' ? JSON.parse(row.months) : (row.months || null);
+                    const parsedCampaignStart = typeof row.campaign_start === 'string' ? JSON.parse(row.campaign_start) : (row.campaign_start || null);
+                    const seasonTotal = (parsedSeasons || []).reduce((sum: number, s: any) => sum + Math.max(1, Math.floor(s.days) || 1), 0);
+                    fetchedCalendar = {
+                        id: row.id,
+                        seasons: parsedSeasons,
+                        months: normalizeMonths(parsedMonths, seasonTotal),
+                        day_names: parsedDayNames,
+                        day_parts: normalizeDayParts(parsedDayParts, parsedSeasons.length, row.hours_per_day),
+                        campaign_start: parsedCampaignStart || { year: 1, month: 0, day: 0, hour: 0 },
+                        hours_per_day: row.hours_per_day,
+                        current_hour: row.current_hour,
+                        current_day: row.current_day,
+                        created_at: row.created_at,
+                        updated_at: row.updated_at,
+                    };
+                    localStorage.setItem('dnd_world_calendar', JSON.stringify(fetchedCalendar));
+                } else {
+                    localStorage.removeItem('dnd_world_calendar');
+                }
+            } catch (err) {
+                const saved = localStorage.getItem('dnd_world_calendar');
+                if (saved) {
+                    try {
+                        fetchedCalendar = JSON.parse(saved);
+                    } catch (e) {
+                        console.error("Local world calendar parsing failed", e);
+                    }
+                }
+            }
+            setCalendar(fetchedCalendar);
 
             setFactions(fetchedFactions);
             setFactionMatrix(fetchedMatrix);
@@ -471,6 +521,86 @@ const Dashboard: React.FC = () => {
         }
     };
 
+    const updateLocalCalendar = (calendar: WorldCalendar) => {
+        setCalendar(calendar);
+        try {
+            localStorage.setItem('dnd_world_calendar', JSON.stringify(calendar));
+        } catch (e) {
+            console.warn("Could not cache world calendar:", e);
+        }
+    };
+
+    const dismissClockEvent = useCallback((id: string) => {
+        setClockEventNotifications(prev => prev.filter(n => n.id !== id));
+    }, []);
+
+    const fireClockEvents = useCallback((events: ClockEventTriggered[]) => {
+        if (!events || events.length === 0) return;
+        const notifications: ClockEventNotification[] = events.map(ev => ({
+            ...ev,
+            id: `${ev.clockId}-${ev.part}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        }));
+        setClockEventNotifications(prev => [...prev, ...notifications].slice(-5));
+    }, []);
+
+    // Auto-advance progress clocks whenever the world calendar moves forward
+    useEffect(() => {
+        if (!calendar || clocks.length === 0) return;
+
+        const changed: Clock[] = [];
+        const triggered: ClockEventTriggered[] = [];
+
+        for (const clock of clocks) {
+            const unit = clock.unit || 'day';
+            const position = getClockPosition(calendar, clock);
+
+            if (!clock.auto_tracked) {
+                // First sync: record the current position without back-filling progress
+                changed.push({
+                    ...clock,
+                    auto_tracked: true,
+                    last_synced_day: getAbsoluteDay(calendar),
+                    last_synced_hour: getElapsedWorldHours(calendar),
+                });
+                continue;
+            }
+
+            const last = unit === 'hour' ? (clock.last_synced_hour ?? 0) : (clock.last_synced_day ?? 0);
+            const delta = position - last;
+            if (delta > 0) {
+                const { clock: advanced, triggered: evs } = advanceClock(clock, delta);
+                changed.push({
+                    ...advanced,
+                    last_synced_day: unit === 'day' ? position : (clock.last_synced_day ?? 0),
+                    last_synced_hour: unit === 'hour' ? position : (clock.last_synced_hour ?? 0),
+                });
+                triggered.push(...evs);
+            }
+        }
+
+        if (changed.length === 0) return;
+
+        changed.forEach(c => updateLocalClock(c));
+        if (triggered.length > 0 && user?.profile.role === 'DM') {
+            fireClockEvents(triggered);
+        }
+
+        ensureFreshSession()
+            .then(() => Promise.all(changed.map(c =>
+                withTimeout(
+                    supabase.from('progress_clocks').update({
+                        filled: c.filled,
+                        last_synced_day: c.last_synced_day ?? 0,
+                        last_synced_hour: c.last_synced_hour ?? 0,
+                        auto_tracked: c.auto_tracked ?? false,
+                    }).eq('id', c.id),
+                    5000,
+                    "Clock synchronisation timed out."
+                )
+            )))
+            .catch(err => console.error("Clock auto-advance persistence failed:", err));
+    }, [calendar, clocks, user?.profile.role, fireClockEvents]);
+
     const removeLocalItem = (type: 'map'|'pin'|'character'|'pintype'|'wikipage'|'label'|'clock'|'faction', id: string) => {
         if(type === 'map') setMaps(prev => prev.filter(m => m.id !== id));
         if(type === 'pin') setPins(prev => prev.filter(p => p.id !== id));
@@ -621,10 +751,11 @@ const Dashboard: React.FC = () => {
     
     return (
         <AppContext.Provider value={{ 
-            maps, pinTypes, pins, labels, clocks, characters, wikiPages, factions, factionMatrix, isPlayerView, error, setError, refreshData, setIsPlayerView,
+            maps, pinTypes, pins, labels, clocks, characters, wikiPages, factions, factionMatrix, calendar, isPlayerView, error, setError, refreshData, setIsPlayerView,
             updateLocalPin, updateLocalMap, updateLocalLabel, updateLocalClock, updateLocalCharacter, updateLocalPinType, updateLocalWikiPage,
-            updateLocalFaction, updateLocalFactionMatrix, removeLocalItem,
-            expandedWikiSection, setExpandedWikiSection
+            updateLocalFaction, updateLocalFactionMatrix, updateLocalCalendar, removeLocalItem,
+            expandedWikiSection, setExpandedWikiSection,
+            clockEventNotifications, fireClockEvents, dismissClockEvent
         }}>
             <div className="flex h-screen w-full flex-col md:flex-row overflow-hidden bg-dnd-dark text-dnd-text">
                 {error && (
@@ -646,6 +777,29 @@ const Dashboard: React.FC = () => {
                                 <Icon name="close" className="w-4 h-4" />
                             </button>
                         </div>
+                    </div>
+                )}
+                
+                {/* Clock Event Popups */}
+                {clockEventNotifications.length > 0 && (
+                    <div className="fixed top-4 right-4 z-[120] w-80 max-w-[calc(100vw-2rem)] space-y-2">
+                        {clockEventNotifications.map(n => (
+                            <div key={n.id} className="rounded-2xl border border-dnd-gold/30 bg-dnd-panel/95 backdrop-blur-xl shadow-2xl overflow-hidden">
+                                <div className="flex items-center justify-between gap-2 bg-dnd-gold/10 border-b border-dnd-gold/15 px-4 py-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <Icon name="clock" className="w-3.5 h-3.5 text-dnd-gold flex-shrink-0" />
+                                        <span className="text-[10px] font-bold uppercase tracking-widest text-dnd-gold truncate">{n.clockTitle} · Part {n.part}</span>
+                                    </div>
+                                    <button onClick={() => dismissClockEvent(n.id)} className="p-1 text-dnd-text/40 hover:text-white transition-colors flex-shrink-0">
+                                        <Icon name="close" className="w-3.5 h-3.5" />
+                                    </button>
+                                </div>
+                                <div className="p-4">
+                                    <h4 className="font-serif font-bold text-white text-sm leading-snug">{n.title}</h4>
+                                    {n.text && <p className="text-xs text-dnd-text/70 mt-1.5 leading-relaxed">{n.text}</p>}
+                                </div>
+                            </div>
+                        ))}
                     </div>
                 )}
                 
@@ -780,6 +934,7 @@ const Dashboard: React.FC = () => {
                             onWikiPageManagerOpen={() => setWikiPageManagerOpen(true)}
                             onPlayerManagerOpen={() => setPlayerManagerOpen(true)}
                             onClockManagerOpen={() => setClockManagerOpen(true)}
+                            onCalendarManagerOpen={() => setCalendarManagerOpen(true)}
                             onFactionManagerOpen={() => setFactionManagerOpen(true)}
                             onSignOut={() => signOut()}
                             onUserSettingsOpen={() => setUserSettingsOpen(true)}
@@ -789,6 +944,7 @@ const Dashboard: React.FC = () => {
                     {isMapManagerOpen && <MapManagerModal isOpen={isMapManagerOpen} onClose={() => setMapManagerOpen(false)} />}
                     {isPinTypeManagerOpen && <PinTypeManagerModal isOpen={isPinTypeManagerOpen} onClose={() => setPinTypeManagerOpen(false)} />}
                     {isClockManagerOpen && <ClockManagerModal isOpen={isClockManagerOpen} onClose={() => setClockManagerOpen(false)} />}
+                    {isCalendarManagerOpen && <CalendarManagerModal isOpen={isCalendarManagerOpen} onClose={() => setCalendarManagerOpen(false)} />}
                     {isFactionManagerOpen && <FactionManagerModal isOpen={isFactionManagerOpen} onClose={() => setFactionManagerOpen(false)} />}
                     {isPlayerManagerOpen && <PlayerManagerModal isOpen={isPlayerManagerOpen} onClose={() => setPlayerManagerOpen(false)} />}
                     {isCharacterManagerOpen && (
