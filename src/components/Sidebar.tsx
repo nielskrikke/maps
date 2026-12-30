@@ -746,6 +746,22 @@ const Sidebar: React.FC<SidebarProps> = ({
                         <Icon name="chevron-right" className="w-3.5 h-3.5 text-dnd-text/20 group-hover:text-dnd-gold transition-all" />
                     </button>
 
+                    {!isPlayerView && (
+                        <button
+                            onClick={onTimelineOpen}
+                            className="w-full flex items-center space-x-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/5 hover:border-dnd-gold/30 p-2.5 shadow-inner transition-all group text-left relative z-10"
+                            title="Campaign Timeline — upcoming clock events on the calendar"
+                        >
+                            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-dnd-dark border border-white/10 overflow-hidden text-dnd-gold group-hover:border-dnd-gold/50 transition-colors shadow-xl text-xs">
+                                <Icon name="scroll" className="w-4 h-4 text-dnd-gold group-hover:scale-110 transition-transform" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                                <p className="font-bold truncate text-xs text-white group-hover:text-dnd-gold transition-colors font-serif">Campaign Timeline</p>
+                            </div>
+                            <Icon name="chevron-right" className="w-3.5 h-3.5 text-dnd-text/20 group-hover:text-dnd-gold transition-all" />
+                        </button>
+                    )}
+
                     <div className="flex items-center justify-between p-2 rounded-xl bg-white/5 border border-white/5 shadow-xl">
                         <button 
                             onClick={onDMToolsOpen}
