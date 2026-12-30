@@ -23,13 +23,14 @@ interface SidebarProps {
     onDMToolsOpen: () => void;
     onUserSettingsOpen: () => void;
     onFactionManagerOpen: () => void;
+    onTimelineOpen: () => void;
 }
 
 const Sidebar: React.FC<SidebarProps> = ({ 
     selectedMap, selectedPin, selectedCharacter, selectedWikiPage,
     onSelectMap, onSelectPin, onSelectCharacter, onSelectWikiPage,
     currentView, onViewChange, onDMToolsOpen, onUserSettingsOpen,
-    onFactionManagerOpen
+    onFactionManagerOpen, onTimelineOpen
 }) => {
     const { user, signOut } = useAuth();
     const { 
@@ -333,6 +334,20 @@ const Sidebar: React.FC<SidebarProps> = ({
 
     const rootMaps = displayMaps.filter(m => !m.parent_map_id || !displayMaps.find(p => p.id === m.parent_map_id)).sort((a, b) => a.name.localeCompare(b.name));
 
+    const calendarInfo = calendar ? (
+        <>
+            <div className="text-sm font-serif font-bold text-dnd-gold leading-tight truncate">
+                {(() => { const p = getCurrentDayPart(calendar); return p ? `${p.name} · ` : ''; })()}{formatTime(calendar)}
+            </div>
+            <div className="text-[11px] text-dnd-text/70 font-semibold mt-0.5 truncate">
+                {getMonthName(calendar)} {getDayOfMonth(calendar)}{(() => { const s = calendar.seasons[getSeasonIndex(calendar)]?.name; return s ? `, ${s}` : ''; })()}
+            </div>
+            <div className="text-[9px] text-dnd-text/40 uppercase tracking-widest font-bold mt-0.5 truncate">
+                {getWeekdayName(calendar)} • Year {getYearNumber(calendar)} • Day {calendar.current_day + 1}
+            </div>
+        </>
+    ) : null;
+
     return (
         <aside className="flex h-full w-full flex-col md:w-64 bg-dnd-panel/80 backdrop-blur-md border-r border-white/5 p-3 shadow-2xl z-20 relative overflow-hidden">
             {/* Background Accent */}
@@ -375,15 +390,20 @@ const Sidebar: React.FC<SidebarProps> = ({
             {/* World Calendar */}
             {calendar ? (
                 <div className="mt-3 rounded-xl border border-dnd-gold/10 bg-dnd-gold/[0.05] px-3 py-2 relative overflow-hidden z-10">
-                    <div className="text-sm font-serif font-bold text-dnd-gold leading-tight truncate">
-                        {(() => { const p = getCurrentDayPart(calendar); return p ? `${p.name} · ` : ''; })()}{formatTime(calendar)}
-                    </div>
-                    <div className="text-[11px] text-dnd-text/70 font-semibold mt-0.5 truncate">
-                        {getMonthName(calendar)} {getDayOfMonth(calendar)}{(() => { const s = calendar.seasons[getSeasonIndex(calendar)]?.name; return s ? `, ${s}` : ''; })()}
-                    </div>
-                    <div className="text-[9px] text-dnd-text/40 uppercase tracking-widest font-bold mt-0.5 truncate">
-                        {getWeekdayName(calendar)} • Year {getYearNumber(calendar)} • Day {calendar.current_day + 1}
-                    </div>
+                    {user?.profile.role === 'DM' && !isPlayerView ? (
+                        <button
+                            onClick={onTimelineOpen}
+                            className="w-full text-left rounded-lg hover:bg-white/5 transition-colors group"
+                            title="Open the campaign timeline"
+                        >
+                            {calendarInfo}
+                            <div className="flex items-center justify-end gap-0.5 mt-1 text-[8px] font-bold uppercase tracking-widest text-dnd-text/25 group-hover:text-dnd-gold transition-colors">
+                                Timeline <Icon name="chevron-right" className="w-2.5 h-2.5" />
+                            </div>
+                        </button>
+                    ) : (
+                        <div>{calendarInfo}</div>
+                    )}
 
                     {user?.profile.role === 'DM' && !isPlayerView && (
                         <div className="mt-2 pt-2 border-t border-white/10 grid grid-cols-2 gap-2">

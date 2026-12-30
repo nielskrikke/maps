@@ -238,18 +238,16 @@ export const formatTime = (cal: WorldCalendar | null): string => {
 };
 
 /**
- * The day part currently in effect (e.g. "Dawn"). A part spans from its start
- * hour to the next part's start hour; the last part wraps around to the first
- * part of the following day (so pre-dawn hours belong to the final part).
- * Start hours are read per season; the current hour is the display hour
- * (campaign start hour included).
+ * The day part in effect at a given hour (0-based) and season index. A part
+ * spans from its start hour to the next part's start hour; the last part wraps
+ * around to the first part of the following day (so pre-dawn hours belong to
+ * the final part).
  */
-export const getCurrentDayPart = (cal: WorldCalendar | null, seasonIdx?: number): DayPartDef | null => {
+export const getDayPartForHour = (cal: WorldCalendar | null, hour: number, seasonIdx = 0): DayPartDef | null => {
   if (!cal) return null;
   const parts = cal.day_parts || [];
   if (parts.length === 0) return null;
-  const sIdx = seasonIdx ?? getSeasonIndex(cal);
-  const hour = getDisplayHour(cal);
+  const h = Math.max(0, Math.min(Math.max(0, cal.hours_per_day - 1), hour));
 
   let current: DayPartDef | null = null;
   let currentStart = -1;
@@ -257,18 +255,27 @@ export const getCurrentDayPart = (cal: WorldCalendar | null, seasonIdx?: number)
   let latestStart = -1;
 
   for (const part of parts) {
-    const start = Math.max(0, Math.min(cal.hours_per_day - 1, part.start_hours?.[sIdx] ?? 0));
+    const start = Math.max(0, Math.min(cal.hours_per_day - 1, part.start_hours?.[seasonIdx] ?? 0));
     if (start > latestStart) {
       latestStart = start;
       latest = part;
     }
-    if (start <= hour && start >= currentStart) {
+    if (start <= h && start >= currentStart) {
       currentStart = start;
       current = part;
     }
   }
 
   return current ?? latest;
+};
+
+/**
+ * The day part currently in effect (e.g. "Dawn"), using the current display
+ * hour and the current season's start hours.
+ */
+export const getCurrentDayPart = (cal: WorldCalendar | null, seasonIdx?: number): DayPartDef | null => {
+  if (!cal) return null;
+  return getDayPartForHour(cal, getDisplayHour(cal), seasonIdx ?? getSeasonIndex(cal));
 };
 
 /** Advance one hour; rolls over to the next day when passing midnight. */

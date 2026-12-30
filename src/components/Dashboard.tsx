@@ -9,6 +9,7 @@ import PinDetails from './PinDetails';
 import Wiki from './Wiki';
 import { MapManagerModal, PinEditorModal, PinTypeManagerModal, PlayerManagerModal, CharacterManagerModal, DMToolsModal, UserSettingsModal, WikiPageManagerModal, LabelEditorModal, ClockManagerModal, CalendarManagerModal } from './Modals';
 import { FactionManagerModal } from './FactionManagerModal';
+import { CampaignTimelineModal } from './CampaignTimelineModal';
 import { Icon } from './Icons';
 import { AppContext } from '../contexts/AppContext';
 import { normalizeDayParts, normalizeMonths, getAbsoluteDay, getElapsedWorldHours } from '../lib/calendar';
@@ -56,6 +57,7 @@ const Dashboard: React.FC = () => {
     const [isWikiPageTypeManagerOpen, setWikiPageTypeManagerOpen] = useState(false);
     const [isClockManagerOpen, setClockManagerOpen] = useState(false);
     const [isCalendarManagerOpen, setCalendarManagerOpen] = useState(false);
+    const [isTimelineOpen, setTimelineOpen] = useState(false);
     const [isFactionManagerOpen, setFactionManagerOpen] = useState(false);
     const [isUserSettingsOpen, setUserSettingsOpen] = useState(false);
     const [editingPin, setEditingPin] = useState<Partial<Pin> | null>(null);
@@ -824,6 +826,7 @@ const Dashboard: React.FC = () => {
                     onDMToolsOpen={() => setDMToolsOpen(true)}
                     onUserSettingsOpen={() => setUserSettingsOpen(true)}
                     onFactionManagerOpen={() => setFactionManagerOpen(true)}
+                    onTimelineOpen={() => setTimelineOpen(true)}
                 />
                 <main className="relative flex-1 p-2 md:p-4 overflow-hidden">
                     <div className="h-full w-full glass-panel overflow-hidden relative">
@@ -935,6 +938,7 @@ const Dashboard: React.FC = () => {
                             onPlayerManagerOpen={() => setPlayerManagerOpen(true)}
                             onClockManagerOpen={() => setClockManagerOpen(true)}
                             onCalendarManagerOpen={() => setCalendarManagerOpen(true)}
+                            onTimelineOpen={() => setTimelineOpen(true)}
                             onFactionManagerOpen={() => setFactionManagerOpen(true)}
                             onSignOut={() => signOut()}
                             onUserSettingsOpen={() => setUserSettingsOpen(true)}
@@ -945,6 +949,7 @@ const Dashboard: React.FC = () => {
                     {isPinTypeManagerOpen && <PinTypeManagerModal isOpen={isPinTypeManagerOpen} onClose={() => setPinTypeManagerOpen(false)} />}
                     {isClockManagerOpen && <ClockManagerModal isOpen={isClockManagerOpen} onClose={() => setClockManagerOpen(false)} />}
                     {isCalendarManagerOpen && <CalendarManagerModal isOpen={isCalendarManagerOpen} onClose={() => setCalendarManagerOpen(false)} />}
+                    {isTimelineOpen && <CampaignTimelineModal isOpen={isTimelineOpen} onClose={() => setTimelineOpen(false)} />}
                     {isFactionManagerOpen && <FactionManagerModal isOpen={isFactionManagerOpen} onClose={() => setFactionManagerOpen(false)} />}
                     {isPlayerManagerOpen && <PlayerManagerModal isOpen={isPlayerManagerOpen} onClose={() => setPlayerManagerOpen(false)} />}
                     {isCharacterManagerOpen && (

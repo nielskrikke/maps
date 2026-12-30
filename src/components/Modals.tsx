@@ -142,13 +142,14 @@ interface DMToolsModalProps {
     onPlayerManagerOpen: () => void;
     onClockManagerOpen: () => void;
     onCalendarManagerOpen: () => void;
+    onTimelineOpen: () => void;
     onFactionManagerOpen: () => void;
     onSignOut: () => void;
     onUserSettingsOpen: () => void;
 }
 
 export const DMToolsModal: React.FC<DMToolsModalProps> = ({
-    isOpen, onClose, onMapManagerOpen, onCharacterManagerOpen, onPinTypeManagerOpen, onWikiPageManagerOpen, onPlayerManagerOpen, onClockManagerOpen, onCalendarManagerOpen, onFactionManagerOpen, onSignOut, onUserSettingsOpen
+    isOpen, onClose, onMapManagerOpen, onCharacterManagerOpen, onPinTypeManagerOpen, onWikiPageManagerOpen, onPlayerManagerOpen, onClockManagerOpen, onCalendarManagerOpen, onTimelineOpen, onFactionManagerOpen, onSignOut, onUserSettingsOpen
 }) => {
     const { user } = useAuth();
     const handleAction = (action: () => void) => {
@@ -205,6 +206,16 @@ export const DMToolsModal: React.FC<DMToolsModalProps> = ({
                         <div>
                             <div className="font-bold text-sm text-white/90 group-hover:text-white transition-colors">World Calendar</div>
                             <div className="text-[10px] text-dnd-text/30">Build seasons, days and hours of your world</div>
+                        </div>
+                    </button>
+
+                    <button onClick={() => handleAction(onTimelineOpen)} className="w-full flex items-center gap-4 p-4 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/5 hover:border-dnd-gold/20 transition-all group text-left shadow-md">
+                        <div className="p-2.5 rounded-lg bg-dnd-dark text-dnd-gold group-hover:scale-105 transition-transform">
+                            <Icon name="scroll" className="w-5 h-5" />
+                        </div>
+                        <div>
+                            <div className="font-bold text-sm text-white/90 group-hover:text-white transition-colors">Campaign Timeline</div>
+                            <div className="text-[10px] text-dnd-text/30">See upcoming clock events on the calendar</div>
                         </div>
                     </button>
 
